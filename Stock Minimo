@@ -1,0 +1,261 @@
+function onOpen() {
+  var ui = SpreadsheetApp.getUi();
+  ui.createMenu("📦 Stock")
+    .addItem("Procesar Stock", "separarPorFamilia")
+    .addItem("Generar Reporte PDF", "generarReportePDF")
+    .addToUi();
+}
+
+function separarPorFamilia() {
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var hojaOrigen = ss.getSheetByName("StockMinimo");
+  var rangoOrigen = hojaOrigen.getDataRange();
+  var datos = rangoOrigen.getValues();
+  var fondos = rangoOrigen.getBackgrounds();
+  var textos = rangoOrigen.getFontColors();
+
+  if (datos.length < 2) return;
+
+  var encabezados = datos[0];
+  var filas = datos.slice(1);
+  var fondosFilas = fondos.slice(1);
+  var textosFilas = textos.slice(1);
+
+  var familias = {};
+
+  // Agrupar por familia y guardar colores de origen por ItemNo
+  filas.forEach(function(fila, idx) {
+    var itemNo = fila[0];
+    if (!itemNo) return;
+    var familia = String(itemNo).substring(0, 3);
+    if (!familias[familia]) {
+      familias[familia] = {
+        registros: [],
+        coloresOrigen: {} // map ItemNo -> {fondo, texto}
+      };
+    }
+    familias[familia].registros.push(fila);
+    familias[familia].coloresOrigen[String(itemNo)] = {
+      fondo: fondosFilas[idx][6],
+      texto: textosFilas[idx][6]
+    };
+  });
+
+  // Ordenar la hoja madre por ItemNo (igual que antes)
+  ordenarPorItemNo(hojaOrigen, encabezados, filas);
+
+  // Procesar cada familia
+  for (var familia in familias) {
+    var hojaFamilia = ss.getSheetByName(familia);
+
+    // Guardar observaciones y colores previos (si la hoja ya existía)
+    var obsPrevias = {};
+    var coloresPrevios = {}; // map ItemNo -> {fondo, texto}
+    if (hojaFamilia) {
+      var rangoPrevio = hojaFamilia.getDataRange();
+      var datosPrevios = rangoPrevio.getValues();
+      var fondosPrev = rangoPrevio.getBackgrounds();
+      var textosPrev = rangoPrevio.getFontColors();
+      for (var i = 1; i < datosPrevios.length; i++) {
+        var itemPrevio = datosPrevios[i][0];
+        if (itemPrevio) {
+          var key = String(itemPrevio);
+          obsPrevias[key] = datosPrevios[i][6];
+          coloresPrevios[key] = {
+            fondo: fondosPrev[i][6],
+            texto: textosPrev[i][6]
+          };
+        }
+      }
+      ss.deleteSheet(hojaFamilia);
+    }
+
+    hojaFamilia = ss.insertSheet(familia);
+
+    // Preparar filas actuales (conservando Obs previas si existen)
+    var registros = familias[familia].registros;
+    var coloresOrigenMap = familias[familia].coloresOrigen;
+    var filasActuales = registros.map(function(r) {
+      var fila = r.slice();
+      var key = String(fila[0]);
+      fila[6] = (obsPrevias[key] !== undefined) ? obsPrevias[key] : (fila[6] || "");
+      return fila;
+    });
+
+    // Escribe los datos ya ordenados por stock (ordenarPorStock escribe la hoja)
+    ordenarPorStock(hojaFamilia, encabezados, filasActuales);
+
+    // --- Aquí está la corrección clave: después de escribir, leer el orden real y aplicar colores por ItemNo ---
+    var numFilas = filasActuales.length;
+    if (numFilas > 0) {
+      var itemsEnHoja = hojaFamilia.getRange(2, 1, numFilas, 1).getValues();
+      var fondosArray = [];
+      var textosArray = [];
+      var DEFAULT_BG = "#ffffff";
+      var DEFAULT_FG = "#000000";
+
+      for (var j = 0; j < itemsEnHoja.length; j++) {
+        var key = String(itemsEnHoja[j][0]);
+        if (coloresPrevios[key]) {
+          fondosArray.push([coloresPrevios[key].fondo || DEFAULT_BG]);
+          textosArray.push([coloresPrevios[key].texto || DEFAULT_FG]);
+        } else if (coloresOrigenMap[key]) {
+          fondosArray.push([coloresOrigenMap[key].fondo || DEFAULT_BG]);
+          textosArray.push([coloresOrigenMap[key].texto || DEFAULT_FG]);
+        } else {
+          fondosArray.push([DEFAULT_BG]);
+          textosArray.push([DEFAULT_FG]);
+        }
+      }
+
+      // Aplicar a la columna "Obs Compras" (columna 7)
+      hojaFamilia.getRange(2, 7, numFilas, 1).setBackgrounds(fondosArray).setFontColors(textosArray);
+    }
+  }
+}
+
+function ordenarPorItemNo(hoja, encabezados, filas) {
+  filas.sort(function(a, b) {
+    return a[0].toString().localeCompare(b[0].toString());
+  });
+  
+  filas = aplicarFormatoNumerico(filas);
+  
+  hoja.clear();
+  hoja.getRange(1, 1, 1, encabezados.length).setValues([encabezados]);
+  hoja.getRange(2, 1, filas.length, encabezados.length).setValues(filas);
+  aplicarFormatoHoja(hoja, filas.length, encabezados.length);
+  hoja.autoResizeColumns(1, encabezados.length);
+}
+
+function ordenarPorStock(hoja, encabezados, filas) {
+  filas = aplicarFormatoNumerico(filas);
+  
+  filas.sort(function(a, b) {
+    var stockA = normalizarNumeroFlexible(a[3]);
+    var stockB = normalizarNumeroFlexible(b[3]);
+    return stockB - stockA;
+  });
+  
+  hoja.getRange(1, 1, 1, encabezados.length).setValues([encabezados]);
+  hoja.getRange(2, 1, filas.length, encabezados.length).setValues(filas);
+  aplicarFormatoHoja(hoja, filas.length, encabezados.length);
+  hoja.autoResizeColumns(1, encabezados.length);
+}
+
+function normalizarNumeroFlexible(valor) {
+  if (typeof valor === "number") return Math.round(valor);
+
+  if (typeof valor === "string") {
+    var limpio = valor.trim();
+    var formatoEuropeo = /^[\d.]+,\d{1,2}$/;
+    if (formatoEuropeo.test(limpio)) {
+      limpio = limpio.replace(/\./g, "").replace(",", ".");
+    } else {
+      limpio = limpio.replace(/,/g, "");
+    }
+
+    var num = parseFloat(limpio);
+    return isNaN(num) ? null : Math.round(num);
+  }
+
+  return null;
+}
+
+function aplicarFormatoNumerico(filas) {
+  return filas.map(function(fila) {
+    for (var i = 2; i <= 5; i++) {
+      var convertido = normalizarNumeroFlexible(fila[i]);
+      if (convertido !== null) {
+        fila[i] = convertido;
+      }
+    }
+    return fila;
+  });
+}
+
+function aplicarFormatoHoja(hoja, numFilas, numCols) {
+  var rangoNumerico = hoja.getRange(2, 3, numFilas, 4);
+  rangoNumerico.setNumberFormat("#.##0");
+}
+
+function generarReportePDF() {
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var hojas = ss.getSheets();
+  var hojaReporte = ss.getSheetByName("Reporte");
+  
+  if (hojaReporte) {
+    hojaReporte.clear();
+  } else {
+    hojaReporte = ss.insertSheet("Reporte");
+  }
+
+  var filaActual = 1;
+
+  // 🔹 Insertar cabecera con fecha y hora
+  var fechaHora = Utilities.formatDate(new Date(), "GMT-3", "dd/MM/yyyy HH:mm");
+  hojaReporte.getRange(filaActual, 1).setValue("📊 Reporte de Stock");
+  hojaReporte.getRange(filaActual, 1).setFontWeight("bold").setFontSize(14);
+  filaActual++;
+
+  hojaReporte.getRange(filaActual, 1).setValue("Generado el: " + fechaHora);
+  hojaReporte.getRange(filaActual, 1).setFontStyle("italic").setFontSize(10);
+  filaActual += 2;
+
+  // 🔹 A partir de acá sigue igual, copiando familias
+  hojas.forEach(function(hoja) {
+    var nombre = hoja.getName();
+    if (nombre === "StockMinimo" || nombre === "Reporte") return;
+
+    var rangoDatos = hoja.getDataRange();
+    var datos = rangoDatos.getValues();
+    var colores = rangoDatos.getBackgrounds();
+
+    if (datos.length < 2) return;
+
+    // Título de familia
+    hojaReporte.getRange(filaActual, 1).setValue("Familia: " + nombre);
+    hojaReporte.getRange(filaActual, 1).setFontWeight("bold").setFontSize(12);
+    filaActual++;
+
+    hojaReporte.getRange(filaActual, 1, datos.length, datos[0].length).setValues(datos);
+
+    // Colores de columna Obs (col 7)
+    var obsColores = colores.map(function(fila) { return [fila[6]]; });
+    hojaReporte.getRange(filaActual, 7, datos.length, 1).setBackgrounds(obsColores);
+
+    // Encabezado en gris
+    hojaReporte.getRange(filaActual, 1, 1, datos[0].length)
+      .setFontWeight("bold")
+      .setBackground("#e0e0e0");
+
+    // Formato numérico
+    var numFilas = datos.length - 1;
+    hojaReporte.getRange(filaActual + 1, 3, numFilas, 4).setNumberFormat("#.##0");
+
+    filaActual += datos.length + 2;
+  });
+
+  hojaReporte.autoResizeColumns(1, hojaReporte.getLastColumn());
+
+  // 🔹 Generar nombre del archivo con fecha y hora
+  var fechaArchivo = Utilities.formatDate(new Date(), "GMT-3", "dd-MM-yyyy_HH-mm");
+  var nombreArchivo = "Reporte_Stock_" + fechaArchivo + ".pdf";
+
+  var url = "https://docs.google.com/spreadsheets/d/" + ss.getId() + "/export" +
+            "?format=pdf&portrait=true&size=A4&sheetnames=false&printtitle=false" +
+            "&pagenumbers=true&gridlines=true&fzr=false" +
+            "&gid=" + hojaReporte.getSheetId();
+
+  var opciones = {
+    headers: {
+      "Authorization": "Bearer " + ScriptApp.getOAuthToken()
+    }
+  };
+
+  var blob = UrlFetchApp.fetch(url, opciones).getBlob().setName(nombreArchivo);
+  var carpeta = DriveApp.getRootFolder();
+  var archivo = carpeta.createFile(blob);
+
+  SpreadsheetApp.getUi().alert("✅ Reporte generado en PDF.\nLo podés encontrar en tu Google Drive:\n" + archivo.getName());
+}
